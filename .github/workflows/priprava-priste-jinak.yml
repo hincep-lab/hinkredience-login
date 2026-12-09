@@ -1,0 +1,58 @@
+name: Připravit podepsanou aktualizaci
+on:
+  push:
+    branches: [friday/priprava-priste-jinak-20261209]
+permissions:
+  contents: write
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 608ab3445c0d82d1d2932f339d8459e9c0824c35
+      - name: Ověřit podepsaný build z hlavní větve
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected=855b076888a6a51809af2e123209fbbaa705e44c
+          src="$RUNNER_TEMP/hink-release"
+          meta=https://raw.githubusercontent.com/hincep-lab/hinkredience/web-build/apk.json
+          found=0
+          for i in $(seq 1 43); do
+            info=$(curl -fsSL --max-time 10 "$meta?stage=$i-$(date +%s)" || true)
+            if jq -e --arg sha "$expected" '.branch == "main" and .commit == $sha and .build > 323' <<<"$info" >/dev/null; then
+              found=1
+              break
+            fi
+            sleep 30
+          done
+          test "$found" -eq 1
+          git clone --quiet --single-branch --depth 1 --branch web-build https://github.com/hincep-lab/hinkredience.git "$src"
+          jq -e --arg sha "$expected" '.branch == "main" and .commit == $sha and .build > 323 and .apk == "hinkredience.apk"' "$src/apk.json"
+          build=$(jq -r .build "$src/apk.json")
+          test "$(stat -c '%s' "$src/hinkredience.apk")" = "$(jq -r .size "$src/apk.json")"
+          printf '%s  %s\n' "$(jq -r .sha256 "$src/apk.json")" "$src/hinkredience.apk" | sha256sum --check
+          sdk=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)
+          "$sdk" verify "$src/hinkredience.apk"
+          old_cert=$("$sdk" verify --print-certs app/hinkredience.apk)
+          new_cert=$("$sdk" verify --print-certs "$src/hinkredience.apk")
+          test -n "$old_cert"
+          test "$old_cert" = "$new_cert"
+          echo "Podpis APK je shodný s vydáním 323."
+          android_version=$((2000 + build))
+          test "$android_version" -gt 2323
+          "${sdk%/*}/aapt" dump badging "$src/hinkredience.apk" > "$RUNNER_TEMP/apk-badging.txt"
+          head -1 "$RUNNER_TEMP/apk-badging.txt"
+          grep -q "^package: name='cz.hink.hinkredience' versionCode='$android_version' " "$RUNNER_TEMP/apk-badging.txt"
+          ls -l "$src/index.html" "$src/main.dart.js"
+          test -f "$src/index.html"
+          test -f "$src/main.dart.js"
+          echo "Připraven podepsaný build $build"
+          rsync -a --exclude='/.git' --exclude='/flutter.js.map' "$src/" app/
+          git add -- app
+          git diff --cached --name-only
+          git diff --cached --quiet && exit 1
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Aplikace $build: Příště jinak"
+          git push origin HEAD:refs/heads/friday/vydani-priste-jinak-20261209
