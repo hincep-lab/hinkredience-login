@@ -814,6 +814,104 @@ async function loadDocumentFromUrl(params) {
 
 const PDF_RANGE_DOWNLOAD_BLOCK_SIZE = 64 * 1024;
 
+class PdfSparseRangeIndex {
+  constructor() { this.root = null; this.seed = 0x9e3779b9; }
+  get length() { return this._size(this.root); }
+  _size(node) { return node?.size ?? 0; }
+  _update(node) {
+    node.size = 1 + this._size(node.left) + this._size(node.right);
+    return node;
+  }
+  _split(node, offset) {
+    if (!node) return [null, null];
+    if (node.value.offset < offset) {
+      const [left, right] = this._split(node.right, offset);
+      node.right = left;
+      return [this._update(node), right];
+    }
+    const [left, right] = this._split(node.left, offset);
+    node.left = right;
+    return [left, this._update(node)];
+  }
+  _merge(left, right) {
+    if (!left || !right) return left ?? right;
+    if (left.priority < right.priority) {
+      left.right = this._merge(left.right, right);
+      return this._update(left);
+    }
+    right.left = this._merge(left, right.left);
+    return this._update(right);
+  }
+  _last(node) {
+    while (node?.right) node = node.right;
+    return node;
+  }
+  add(offset, end) {
+    this.lookup = null;
+    let [left, right] = this._split(this.root, offset);
+    const previous = this._last(left);
+    if (previous && previous.value.end >= offset) {
+      offset = previous.value.offset;
+      end = Math.max(end, previous.value.end);
+      [left] = this._split(left, offset);
+    }
+    const [overlapping, remainder] = this._split(right, end + 1);
+    if (overlapping) end = Math.max(end, this._last(overlapping).value.end);
+    this.seed ^= this.seed << 13;
+    this.seed ^= this.seed >>> 17;
+    this.seed ^= this.seed << 5;
+    const node = { value: { offset, end }, priority: this.seed >>> 0, size: 1, left: null, right: null };
+    this.root = this._merge(this._merge(left, node), remainder);
+  }
+  floorIndex(offset) {
+    let node = this.root, before = 0, result = -1;
+    while (node) {
+      if (node.value.offset <= offset) {
+        result = before + this._size(node.left);
+        before = result + 1;
+        node = node.right;
+      } else node = node.left;
+    }
+    return result;
+  }
+  find(offset) {
+    const cached = this.lookup;
+    if (cached && offset >= cached.range.offset && offset < cached.until) return cached.range;
+    let node = this.root, range, until = Infinity;
+    while (node) {
+      if (node.value.offset <= offset) {
+        range = node.value;
+        node = node.right;
+      } else {
+        until = node.value.offset;
+        node = node.left;
+      }
+    }
+    this.lookup = range ? { range, until } : null;
+    return range;
+  }
+  at(index) {
+    let node = this.root;
+    while (node && index >= 0) {
+      const left = this._size(node.left);
+      if (index === left) return node.value;
+      if (index < left) node = node.left;
+      else { index -= left + 1; node = node.right; }
+    }
+    return undefined;
+  }
+  *[Symbol.iterator]() {
+    const stack = [];
+    let node = this.root;
+    while (node || stack.length) {
+      while (node) { stack.push(node); node = node.left; }
+      node = stack.pop();
+      yield node.value;
+      node = node.right;
+    }
+  }
+}
+
 class PdfRangeCache {
   /**
    * @param {string} url
@@ -827,8 +925,8 @@ class PdfRangeCache {
     this.withCredentials = withCredentials;
     this.progressCallbackId = progressCallbackId;
     this.fileSize = 0;
-    /** @type {ByteRange[]} */
-    this.ranges = [];
+    /** @type {PdfSparseRangeIndex} */
+    this.ranges = new PdfSparseRangeIndex();
     /**
      * Nonoverlapping payloads sorted by offset.
      * @type {{offset: number, data: Uint8Array}[]}
@@ -859,7 +957,7 @@ class PdfRangeCache {
   dispose() {
     this.cancel();
     this.chunks = [];
-    this.ranges = [];
+    this.ranges = new PdfSparseRangeIndex();
     this.fullData = null;
     this.bytesCached = 0;
     this.payloadBytes = 0;
@@ -939,7 +1037,7 @@ class PdfRangeCache {
    */
   isDataAvailable(offset, size) {
     if (size <= 0) return true;
-    const range = this.ranges[this._findRangeIndex(this.ranges, offset)];
+    const range = this.ranges.find(offset);
     return range !== undefined && offset + size <= range.end;
   }
 
@@ -950,6 +1048,7 @@ class PdfRangeCache {
    * @returns {number} -1 if offset precedes the first entry.
    */
   _findRangeIndex(ranges, offset) {
+    if (ranges instanceof PdfSparseRangeIndex) return ranges.floorIndex(offset);
     let low = 0;
     let high = ranges.length;
     while (low < high) {
@@ -972,7 +1071,8 @@ class PdfRangeCache {
     /** @type {ByteRange[]} */
     const missing = [];
 
-    for (const range of this.ranges) {
+    for (let i = Math.max(0, this._findRangeIndex(this.ranges, offset)); i < this.ranges.length; i++) {
+      const range = this.ranges.at(i);
       if (range.end <= position) continue;
       if (range.offset >= end) break;
       if (position < range.offset) {
@@ -1051,7 +1151,7 @@ class PdfRangeCache {
     const data = this.fullData;
     this.fullData = null;
     this.chunks = [];
-    this.ranges = [];
+    this.ranges = new PdfSparseRangeIndex();
     this.bytesCached = 0;
     this.payloadBytes = 0;
     this.payloadBuffers.clear();
@@ -1063,18 +1163,7 @@ class PdfRangeCache {
    * @param {number} end
    */
   _addRange(offset, end) {
-    const ranges = [...this.ranges, { offset, end }].sort((a, b) => a.offset - b.offset);
-    /** @type {ByteRange[]} */
-    const merged = [];
-    for (const range of ranges) {
-      const last = merged[merged.length - 1];
-      if (!last || range.offset > last.end) {
-        merged.push({ offset: range.offset, end: range.end });
-      } else {
-        last.end = Math.max(last.end, range.end);
-      }
-    }
-    this.ranges = merged;
+    this.ranges.add(offset, end);
   }
 
   /**
@@ -1168,7 +1257,7 @@ class PdfRangeCache {
       this.fileSize = data.length;
       // The complete response replaces any earlier partial payloads.
       this.chunks = [];
-      this.ranges = [];
+      this.ranges = new PdfSparseRangeIndex();
       this.bytesCached = 0;
       this.payloadBytes = 0;
       this.payloadBuffers.clear();
@@ -1738,6 +1827,16 @@ function _updateMissingFonts(docHandle) {
   return result;
 }
 
+function _captureMissingFonts(fonts, operation) {
+  const previous = lastMissingFonts;
+  lastMissingFonts = fonts;
+  try {
+    return operation();
+  } finally {
+    lastMissingFonts = previous;
+  }
+}
+
 function _resetMissingFonts() {
   missingFonts = {};
 }
@@ -1854,7 +1953,7 @@ function _loadPagesInLimitedTime(docHandle, pagesLoadedCountSoFar, maxPageCountT
  * @param {number[]} loadedPageIndices
  * @param {number|null} maxPageCountToLoadAdditionally
  * @param {number} timeoutMs
- * @returns {Promise<PdfPage[]>}
+ * @returns {Promise<{pages: PdfPage[], missingFonts: Object}>}
  */
 async function _loadPagesInLimitedTimeAsync(
   docHandle,
@@ -1869,14 +1968,18 @@ async function _loadPagesInLimitedTimeAsync(
   const t = timeoutMs != null ? Date.now() + timeoutMs : null;
   /** @type {PdfPage[]} */
   const pages = [];
-  _resetMissingFonts();
+  const fonts = {};
   for (let i = pagesLoadedCountSoFar; i < pageCount; i++) {
     if (loadedPages.has(i)) {
       continue;
     }
     await _ensurePageAvailable(docHandle, i, lifetime);
     lifetime.assertOpen();
-    pages.push(_loadPageMetadata(docHandle, i));
+    pages.push(_captureMissingFonts(fonts, () => _loadPageMetadata(docHandle, i)));
+    if (pages.length % 8 === 0) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      lifetime.assertOpen();
+    }
     if (maxPageCountToLoadAdditionally != null && pages.length >= maxPageCountToLoadAdditionally) {
       break;
     }
@@ -1884,8 +1987,7 @@ async function _loadPagesInLimitedTimeAsync(
       break;
     }
   }
-  _updateMissingFonts(docHandle);
-  return pages;
+  return { pages, missingFonts: fonts };
 }
 
 /**
@@ -1894,27 +1996,30 @@ async function _loadPagesInLimitedTimeAsync(
  * @param {number} docHandle
  * @param {number[]} pageIndices
  * @param {number} timeoutMs
- * @returns {Promise<PdfPage[]>}
+ * @returns {Promise<{pages: PdfPage[], missingFonts: Object}>}
  */
 async function _loadPageIndicesInLimitedTimeAsync(docHandle, pageIndices, timeoutMs, lifetime) {
   const pageCount = Pdfium.wasmExports.FPDF_GetPageCount(docHandle);
   const t = Date.now() + timeoutMs;
   /** @type {PdfPage[]} */
   const pages = [];
-  _resetMissingFonts();
+  const fonts = {};
   for (const i of pageIndices) {
     if (i < 0 || i >= pageCount) {
       continue;
     }
     await _ensurePageAvailable(docHandle, i, lifetime);
     lifetime.assertOpen();
-    pages.push(_loadPageMetadata(docHandle, i));
+    pages.push(_captureMissingFonts(fonts, () => _loadPageMetadata(docHandle, i)));
+    if (pages.length % 8 === 0) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      lifetime.assertOpen();
+    }
     if (Date.now() > t) {
       break;
     }
   }
-  _updateMissingFonts(docHandle);
-  return pages;
+  return { pages, missingFonts: fonts };
 }
 
 /**
@@ -1930,10 +2035,9 @@ function loadPagesProgressively(params) {
 
 async function _loadPagesProgressively(params, lifetime) {
   const { docHandle, firstPageIndex, loadedPageIndices, pageIndices, loadUnitDuration } = params;
-  const pages = pageIndices
+  return pageIndices
     ? await _loadPageIndicesInLimitedTimeAsync(docHandle, pageIndices, loadUnitDuration, lifetime)
     : await _loadPagesInLimitedTimeAsync(docHandle, firstPageIndex, loadedPageIndices, null, loadUnitDuration, lifetime);
-  return { pages, missingFonts: missingFonts[docHandle] };
 }
 
 /**
@@ -1971,13 +2075,17 @@ async function _reloadPages(params, lifetime) {
     }
   }
 
-  _resetMissingFonts();
+  const fonts = {};
   for (const pageIndex of indicesToLoad) {
     await _ensurePageAvailable(docHandle, pageIndex, lifetime);
     lifetime.assertOpen();
-    pages.push(_loadPageMetadata(docHandle, pageIndex));
+    pages.push(_captureMissingFonts(fonts, () => _loadPageMetadata(docHandle, pageIndex)));
+    if (pages.length % 8 === 0) {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      lifetime.assertOpen();
+    }
   }
-  return { pages, missingFonts: missingFonts[docHandle] };
+  return { pages, missingFonts: fonts };
 }
 
 /**
@@ -2281,6 +2389,48 @@ function cancelRender(params) {
  * }}
  */
 function _renderPage(params) {
+  const fonts = {};
+  return _captureMissingFonts(fonts, () => _renderPageWithFonts(params, fonts));
+}
+
+// Match PdfDarkModeToneCurve.transformRgb. The 511 samples come from the Dart caller.
+function applyToneCurve(page, samples) {
+  const api = Pdfium.wasmExports;
+  const scratch = api.malloc(16);
+  if (!scratch) throw new Error('Failed to allocate color components');
+  try {
+    const objects = [];
+    for (let i = 0, n = api.FPDFPage_CountObjects(page); i < n; i++) objects.push(api.FPDFPage_GetObject(page, i));
+    const visited = new Set();
+    while (objects.length) {
+      const obj = objects.pop();
+      if (!obj || visited.has(obj)) continue;
+      visited.add(obj);
+      const type = api.FPDFPageObj_GetType(obj);
+      if (type === 5) { // FPDF_PAGEOBJ_FORM
+        for (let i = 0, n = api.FPDFFormObj_CountObjects(obj); i < n; i++) objects.push(api.FPDFFormObj_GetObject(obj, i));
+      } else if (type === 1 || type === 2) { // FPDF_PAGEOBJ_TEXT or FPDF_PAGEOBJ_PATH
+        recolor(obj, api.FPDFPageObj_GetFillColor, api.FPDFPageObj_SetFillColor);
+        recolor(obj, api.FPDFPageObj_GetStrokeColor, api.FPDFPageObj_SetStrokeColor);
+      }
+    }
+  } finally {
+    api.free(scratch);
+  }
+
+  function recolor(obj, read, write) {
+    if (!read(obj, scratch, scratch + 4, scratch + 8, scratch + 12)) return;
+    const [r, g, b, a] = new Uint32Array(Pdfium.memory.buffer, scratch, 4);
+    const sum = Math.min(r, g, b) + Math.max(r, g, b);
+    const target = samples[sum];
+    const span = Math.min(sum, 510 - sum);
+    const scale = span ? Math.min(target, 510 - target) / span : 0;
+    const channel = c => Math.min(255, Math.max(0, Math.round((target + (2 * c - sum) * scale) / 2)));
+    write(obj, channel(r), channel(g), channel(b), a);
+  }
+}
+
+function _renderPageWithFonts(params, fonts) {
   const {
     docHandle,
     pageIndex,
@@ -2302,7 +2452,6 @@ function _renderPage(params) {
   let bitmap = 0;
 
   try {
-    _resetMissingFonts();
     pageHandle = Pdfium.wasmExports.FPDF_LoadPage(docHandle, pageIndex);
     if (!pageHandle) {
       throw new Error(`Failed to load page ${pageIndex} from document ${docHandle}`);
@@ -2328,6 +2477,7 @@ function _renderPage(params) {
 
     const pdfiumFlags =
       (flags & 0xffff) | (annotationRenderingMode !== PdfAnnotationRenderingMode_none ? FPDF_ANNOT : 0);
+    if (params.toneCurve) applyToneCurve(pageHandle, params.toneCurve);
     Pdfium.wasmExports.FPDF_RenderPageBitmap(bitmap, pageHandle, -x, -y, fullWidth, fullHeight, rotation, pdfiumFlags);
 
     if (formHandle && annotationRenderingMode == PdfAnnotationRenderingMode_annotationAndForms) {
@@ -2344,6 +2494,13 @@ function _renderPage(params) {
       );
     }
     const src = new Uint8Array(Pdfium.memory.buffer, bufferPtr, bufferSize);
+    if (params.invert) {
+      for (let i = 0; i < src.length; i += 4) {
+        src[i] ^= 255;
+        src[i + 1] ^= 255;
+        src[i + 2] ^= 255;
+      }
+    }
     // The internal display hint is used only when Flutter does not need the raw pixels for resizing.
     // Keep transparent/premultiplied images on the established raw path to preserve their alpha semantics.
     const useBitmap = (flags & 0x40000000) && !(flags & premultipliedAlpha) && (backgroundColor >>> 24) === 255;
@@ -2365,15 +2522,13 @@ function _renderPage(params) {
       }
     }
 
-    _updateMissingFonts(docHandle);
-
     return {
       result: {
         imageData: copiedBuffer,
         imageBitmap: imageBitmap,
         width: width,
         height: height,
-        missingFonts: missingFonts[docHandle],
+        missingFonts: fonts,
       },
       transfer: imageBitmap ? [imageBitmap] : [copiedBuffer],
     };
@@ -2420,6 +2575,114 @@ function _memset(ptr, value, num) {
   }
 }
 
+function loadStructTree(params) {
+  return _withDocumentOperation(params, async (lifetime) => {
+    await _ensurePageAvailable(params.docHandle, params.pageIndex, lifetime);
+    lifetime.assertOpen();
+    const fonts = {};
+    return _captureMissingFonts(fonts, () => {
+      const api = Pdfium.wasmExports;
+      const page = api.FPDF_LoadPage(params.docHandle, params.pageIndex);
+      if (!page) throw new Error('Could not load page structure');
+      try {
+        const tree = api.FPDF_StructTree_GetForPage(page);
+        if (!tree) return { roots: null, missingFonts: fonts };
+        try {
+          return { ...readStructure(api, tree, page, params.detail), missingFonts: fonts };
+        } finally {
+          api.FPDF_StructTree_Close(tree);
+        }
+      } finally {
+        api.FPDF_ClosePage(page);
+      }
+    });
+  });
+}
+
+function readStructure(api, tree, page, detail) {
+  const active = new Set();
+  function stringValue(getter, elementHandle) {
+    const size = getter(elementHandle, 0, 0);
+    if (size < 2) return null;
+    const ptr = api.malloc(size);
+    if (!ptr) throw new Error('Could not allocate structure metadata');
+    try {
+      if (getter(elementHandle, ptr, size) !== size) throw new Error('Could not read structure metadata');
+      return new TextDecoder('utf-16le').decode(new Uint8Array(api.memory.buffer, ptr, size - 2));
+    } finally {
+      api.free(ptr);
+    }
+  }
+
+  function element(elementHandle) {
+    if (active.size >= 256 || active.has(elementHandle)) throw new Error('Invalid or excessively deep structure tree');
+    active.add(elementHandle);
+    const children = [];
+    const count = api.FPDF_StructElement_CountChildren(elementHandle);
+    if (count < 0) throw new Error('Could not enumerate structure children');
+    for (let i = 0; i < count; i++) {
+      const child = api.FPDF_StructElement_GetChildAtIndex(elementHandle, i);
+      children.push(child ? element(child) : api.FPDF_StructElement_GetChildMarkedContentID(elementHandle, i));
+    }
+    active.delete(elementHandle);
+    return {
+      type: stringValue(api.FPDF_StructElement_GetType, elementHandle) ?? '',
+      actualText: stringValue(api.FPDF_StructElement_GetActualText, elementHandle),
+      altText: stringValue(api.FPDF_StructElement_GetAltText, elementHandle),
+      language: stringValue(api.FPDF_StructElement_GetLang, elementHandle),
+      children,
+    };
+  }
+
+  const roots = [], objects = [], chars = [];
+  const rootCount = api.FPDF_StructTree_CountChildren(tree);
+  if (rootCount < 0) throw new Error('Could not enumerate structure roots');
+  for (let i = 0; i < rootCount; i++) {
+    const root = api.FPDF_StructTree_GetChildAtIndex(tree, i);
+    if (root) roots.push(element(root));
+  }
+  if (detail === 'hierarchy' || !roots.length) return { roots, objects, chars };
+
+  const indices = new Map();
+  function visit(objectHandle, parent, depth) {
+    if (!objectHandle || depth > 256 || indices.has(objectHandle)) throw new Error('Could not identify a unique page object occurrence');
+    const index = objects.length;
+    indices.set(objectHandle, index);
+    objects.push([parent, api.FPDFPageObj_GetMarkedContentID(objectHandle)]);
+    if (api.FPDFPageObj_GetType(objectHandle) === 5) { // FPDF_PAGEOBJ_FORM
+      const count = api.FPDFFormObj_CountObjects(objectHandle);
+      if (count < 0) throw new Error('Could not enumerate Form objects');
+      for (let i = 0; i < count; i++) visit(api.FPDFFormObj_GetObject(objectHandle, i), index, depth + 1);
+    }
+  }
+  const count = api.FPDFPage_CountObjects(page);
+  if (count < 0) throw new Error('Could not enumerate page objects');
+  for (let i = 0; i < count; i++) visit(api.FPDFPage_GetObject(page, i), -1, 0);
+  const textPage = api.FPDFText_LoadPage(page);
+  if (!textPage) throw new Error('Could not load page text');
+  let box = 0;
+  try {
+    if (detail === 'textAndRects') {
+      box = api.malloc(32);
+      if (!box) throw new Error('Could not allocate character box');
+    }
+    const length = api.FPDFText_CountChars(textPage);
+    if (length < 0) throw new Error('Could not read page text');
+    for (let i = 0; i < length; i++) {
+      const objectHandle = api.FPDFText_GetTextObject(textPage, i);
+      const index = objectHandle ? indices.get(objectHandle) : -1;
+      if (index === undefined) throw new Error('Unrecognized text object');
+      const hasBox = box && api.FPDFText_GetCharBox(textPage, i, box, box + 16, box + 24, box + 8);
+      chars.push([index, api.FPDFText_GetUnicode(textPage, i), api.FPDFText_IsGenerated(textPage, i) === 1,
+        hasBox ? Array.from(new Float64Array(api.memory.buffer, box, 4)) : null]);
+    }
+  } finally {
+    if (box) api.free(box);
+    api.FPDFText_ClosePage(textPage);
+  }
+  return { roots, objects, chars };
+}
+
 /**
  *
  * @param {{pageIndex: number, docHandle: number}} params
@@ -2430,10 +2693,15 @@ function loadText(params) {
 }
 
 async function _loadText(params, lifetime) {
-  _resetMissingFonts();
   const { pageIndex, docHandle } = params;
   await _ensurePageAvailable(docHandle, pageIndex, lifetime);
   lifetime.assertOpen();
+  const fonts = {};
+  return _captureMissingFonts(fonts, () => _loadTextWithFonts(params, fonts));
+}
+
+function _loadTextWithFonts(params, fonts) {
+  const { pageIndex, docHandle } = params;
   const pageHandle = Pdfium.wasmExports.FPDF_LoadPage(docHandle, pageIndex);
   const textPage = Pdfium.wasmExports.FPDFText_LoadPage(pageHandle);
   if (textPage == null) return { fullText: '' };
@@ -2461,8 +2729,7 @@ async function _loadText(params, lifetime) {
   Pdfium.wasmExports.FPDFText_ClosePage(textPage);
   Pdfium.wasmExports.FPDF_ClosePage(pageHandle);
 
-  _updateMissingFonts(docHandle);
-  return { fullText, charRects, missingFonts: missingFonts[docHandle] };
+  return { fullText, charRects, missingFonts: fonts };
 }
 
 // Page objects belong to the loaded page. Keep only index paths between requests.
@@ -3147,7 +3414,7 @@ class PdfFontMapper {
       if (bExact) new Int32Array(Pdfium.memory.buffer, bExact, 1)[0] = 1;
       return this._createMappedFontHandle(cachedFont);
     }
-    if (!fontNamesToIgnore[faceName] && !this.missingFonts[faceName]) {
+    if (!fontNamesToIgnore[faceName]) {
       this.missingFonts[faceName] = {
         face: faceName,
         weight: weight,
@@ -3840,6 +4107,7 @@ const functions = {
   renderPage,
   cancelRender,
   loadText,
+  loadStructTree,
   loadLinks,
   listPageImages,
   decodePageImage,
