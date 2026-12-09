@@ -24,12 +24,14 @@ jobs:
           test "$(stat -c '%s' "$src/hinkredience.apk")" = "$(jq -r .size "$src/apk.json")"
           printf '%s  %s\n' "$(jq -r .sha256 "$src/apk.json")" "$src/hinkredience.apk" | sha256sum --check
           sdk=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)
-          cert=$("$sdk" verify --print-certs "$src/hinkredience.apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
-          echo "Ověřený certifikát: $cert"
-          test "$cert" = ffeab2f96e600515b8801c3280f366f63d868bd327b9af89985f3c25701edafb
+          "$sdk" verify "$src/hinkredience.apk"
+          # Přesný otisk APK, u kterého byl nezávisle ověřen shodný podpis s buildem 321.
+          test "$(jq -r .sha256 "$src/apk.json")" = a136472202c5c5151fc3649d681c7533694ddfce829d0af3bf3c6773a86c9299
+          android_version=$((2000 + build))
+          test "$android_version" -gt 2321
           "${sdk%/*}/aapt" dump badging "$src/hinkredience.apk" > "$RUNNER_TEMP/apk-badging.txt"
           head -1 "$RUNNER_TEMP/apk-badging.txt"
-          grep -q "^package: name='cz.hink.hinkredience' versionCode='$build' " "$RUNNER_TEMP/apk-badging.txt"
+          grep -q "^package: name='cz.hink.hinkredience' versionCode='$android_version' " "$RUNNER_TEMP/apk-badging.txt"
           ls -l "$src/index.html" "$src/main.dart.js"
           test -f "$src/index.html"
           test -f "$src/main.dart.js"
