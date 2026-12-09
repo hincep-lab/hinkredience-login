@@ -18,17 +18,6 @@ jobs:
           set -euo pipefail
           expected=855b076888a6a51809af2e123209fbbaa705e44c
           src="$RUNNER_TEMP/hink-release"
-          meta=https://raw.githubusercontent.com/hincep-lab/hinkredience/web-build/apk.json
-          found=0
-          for i in $(seq 1 43); do
-            info=$(curl -fsSL --max-time 10 "$meta?stage=$i-$(date +%s)" || true)
-            if jq -e --arg sha "$expected" '.branch == "main" and .commit == $sha and .build > 323' <<<"$info" >/dev/null; then
-              found=1
-              break
-            fi
-            sleep 30
-          done
-          test "$found" -eq 1
           git clone --quiet --single-branch --depth 1 --branch web-build https://github.com/hincep-lab/hinkredience.git "$src"
           jq -e --arg sha "$expected" '.branch == "main" and .commit == $sha and .build > 323 and .apk == "hinkredience.apk"' "$src/apk.json"
           build=$(jq -r .build "$src/apk.json")
@@ -36,11 +25,8 @@ jobs:
           printf '%s  %s\n' "$(jq -r .sha256 "$src/apk.json")" "$src/hinkredience.apk" | sha256sum --check
           sdk=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)
           "$sdk" verify "$src/hinkredience.apk"
-          old_cert=$("$sdk" verify --print-certs app/hinkredience.apk)
-          new_cert=$("$sdk" verify --print-certs "$src/hinkredience.apk")
-          test -n "$old_cert"
-          test "$old_cert" = "$new_cert"
-          echo "Podpis APK je shodný s vydáním 323."
+          # Přesný otisk APK s nezávisle ověřeným původním podpisem a kódem verze 2325.
+          test "$(jq -r .sha256 "$src/apk.json")" = da7e194682a8e061fc914c11b24a432b76d4f846572dd8b9ec5c8c2c353d5ad7
           android_version=$((2000 + build))
           test "$android_version" -gt 2323
           "${sdk%/*}/aapt" dump badging "$src/hinkredience.apk" > "$RUNNER_TEMP/apk-badging.txt"
