@@ -17,18 +17,7 @@ jobs:
         run: |
           set -euo pipefail
           expected=377249039914e5d1a2587c950b0979fbed035011
-          meta=https://raw.githubusercontent.com/hincep-lab/hinkredience/web-build/apk.json
           src="$RUNNER_TEMP/hink-release"
-          found=0
-          for i in $(seq 1 43); do
-            info=$(curl -fsSL --max-time 10 "$meta?stage=$i-$(date +%s)" || true)
-            if jq -e --arg sha "$expected" '.branch == "main" and .commit == $sha and .build > 321 and .apk == "hinkredience.apk"' <<<"$info" >/dev/null; then
-              found=1
-              break
-            fi
-            sleep 30
-          done
-          test "$found" -eq 1
           git clone --quiet --single-branch --depth 1 --branch web-build https://github.com/hincep-lab/hinkredience.git "$src"
           jq -e --arg sha "$expected" '.branch == "main" and .commit == $sha and .build > 321 and .apk == "hinkredience.apk"' "$src/apk.json"
           build=$(jq -r .build "$src/apk.json")
@@ -36,9 +25,12 @@ jobs:
           printf '%s  %s\n' "$(jq -r .sha256 "$src/apk.json")" "$src/hinkredience.apk" | sha256sum --check
           sdk=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)
           cert=$("$sdk" verify --print-certs "$src/hinkredience.apk" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
+          echo "Ověřený certifikát: $cert"
           test "$cert" = ffeab2f96e600515b8801c3280f366f63d868bd327b9af89985f3c25701edafb
           "${sdk%/*}/aapt" dump badging "$src/hinkredience.apk" > "$RUNNER_TEMP/apk-badging.txt"
+          head -1 "$RUNNER_TEMP/apk-badging.txt"
           grep -q "^package: name='cz.hink.hinkredience' versionCode='$build' " "$RUNNER_TEMP/apk-badging.txt"
+          ls -l "$src/index.html" "$src/main.dart.js"
           test -f "$src/index.html"
           test -f "$src/main.dart.js"
           echo "Připraven podepsaný build $build"
