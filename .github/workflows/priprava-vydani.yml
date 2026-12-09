@@ -1,0 +1,10 @@
+name: Příprava vydání
+on:
+  push:
+    branches: [friday/priprava-vydani-20261209]
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo 'Kontrola připravenosti distribuční větve; bez nasazení.'
