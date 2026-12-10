@@ -1,0 +1,51 @@
+name: Připravit vydání nového vzhledu
+on:
+  push:
+    branches: [friday/priprava-vizualu-20261210]
+permissions:
+  contents: write
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 70822a66e327b4572e158583d6c2833bcab57621
+      - name: Ověřit a připravit podepsanou aktualizaci
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected=08587dd2ef78638a68ebb06eb8ca459d2c6e0d92
+          cert=ffeab2f96e600515b8801c3280f366f63d868bd327b9af89985f3c25701edafb
+          source_url=https://github.com/hincep-lab/hinkredience.git
+          src="$RUNNER_TEMP/hink-release"
+          previous=""
+          for i in $(seq 1 43); do
+            ref="$(git ls-remote "$source_url" refs/heads/web-build | cut -f1)"
+            if test -n "$ref" && test "$ref" != "$previous"; then
+              previous="$ref"
+              rm -rf "$src"
+              git clone --quiet --single-branch --depth 1 --branch web-build "$source_url" "$src"
+              if jq -e --arg sha "$expected" '.branch == "main" and .commit == $sha and .build == 327 and .apk == "hinkredience.apk"' "$src/apk.json"; then
+                break
+              fi
+            fi
+            sleep 30
+          done
+          jq -e --arg sha "$expected" '.branch == "main" and .commit == $sha and .build == 327 and .apk == "hinkredience.apk" and (.sha256|test("^[a-f0-9]{64}$"))' "$src/apk.json"
+          test "$(stat -c '%s' "$src/hinkredience.apk")" = "$(jq -r .size "$src/apk.json")"
+          printf '%s  %s\n' "$(jq -r .sha256 "$src/apk.json")" "$src/hinkredience.apk" | sha256sum --check
+          sdk=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)
+          "$sdk" verify --print-certs "$src/hinkredience.apk" > "$RUNNER_TEMP/vizual-certs.txt"
+          grep -iE 'SHA-?256' "$RUNNER_TEMP/vizual-certs.txt" | grep -iqF "$cert"
+          "${sdk%/*}/aapt" dump badging "$src/hinkredience.apk" > "$RUNNER_TEMP/vizual-badging.txt"
+          grep -q "^package: name='cz.hink.hinkredience' versionCode='2327' " "$RUNNER_TEMP/vizual-badging.txt"
+          test -s "$src/index.html"
+          test -s "$src/main.dart.js"
+          rsync -a --exclude='/.git' --exclude='/flutter.js.map' "$src/" app/
+          git add -- app
+          git diff --cached --name-only
+          git diff --cached --quiet && exit 1
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Aplikace 327: nový vzhled a zkratka Friday"
+          git push origin HEAD:refs/heads/friday/vydani-vizualu-20261210
