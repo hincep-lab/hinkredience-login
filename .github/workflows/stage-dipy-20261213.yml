@@ -1,0 +1,52 @@
+name: Připravit vydání kategorie Dipy
+on:
+  push:
+    branches: [friday/priprava-dipu-20261213]
+permissions:
+  contents: write
+jobs:
+  stage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 25fa4d39cd86e2705f5f9a6f1d932c691e4087de
+      - name: Ověřit a připravit podepsanou aktualizaci
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected=def59613315a2faaf8ae630bf90746f119548567
+          cert=ffeab2f96e600515b8801c3280f366f63d868bd327b9af89985f3c25701edafb
+          source_url=https://github.com/hincep-lab/hinkredience.git
+          src="$RUNNER_TEMP/hink-release"
+          previous=""
+          for i in $(seq 1 43); do
+            ref="$(git ls-remote "$source_url" refs/heads/web-build | cut -f1)"
+            if test -n "$ref" && test "$ref" != "$previous"; then
+              previous="$ref"
+              rm -rf "$src"
+              git clone --quiet --single-branch --depth 1 --branch web-build "$source_url" "$src"
+              if jq -e --arg sha "$expected" '.branch == "main" and .commit == $sha and (.build | type == "number" and . > 327) and .apk == "hinkredience.apk"' "$src/apk.json"; then
+                break
+              fi
+            fi
+            sleep 30
+          done
+          jq -e --arg sha "$expected" '.branch == "main" and .commit == $sha and (.build | type == "number" and . > 327) and .apk == "hinkredience.apk" and (.sha256|test("^[a-f0-9]{64}$"))' "$src/apk.json"
+          test "$(stat -c '%s' "$src/hinkredience.apk")" = "$(jq -r .size "$src/apk.json")"
+          printf '%s  %s\n' "$(jq -r .sha256 "$src/apk.json")" "$src/hinkredience.apk" | sha256sum --check
+          sdk=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)
+          "$sdk" verify --print-certs "$src/hinkredience.apk" > "$RUNNER_TEMP/dipy-certs.txt"
+          grep -iE 'SHA-?256' "$RUNNER_TEMP/dipy-certs.txt" | grep -iqF "$cert"
+          "${sdk%/*}/aapt" dump badging "$src/hinkredience.apk" > "$RUNNER_TEMP/dipy-badging.txt"
+          code=$((2000 + $(jq -er .build "$src/apk.json")))
+          grep -q "^package: name='cz.hink.hinkredience' versionCode='$code' " "$RUNNER_TEMP/dipy-badging.txt"
+          test -s "$src/index.html"
+          test -s "$src/main.dart.js"
+          rsync -a --exclude='/.git' --exclude='/flutter.js.map' "$src/" app/
+          git add -- app
+          git diff --cached --name-only
+          git diff --cached --quiet && exit 1
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "HINKredience: přidat kategorii Dipy"
+          git push origin HEAD:refs/heads/friday/vydani-dipu-20261213
