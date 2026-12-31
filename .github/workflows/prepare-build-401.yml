@@ -1,4 +1,4 @@
-name: Prepare verified HINKredience build 401
+name: Prepare verified HINKredience build 401 assets
 on:
   push:
     branches:
