@@ -1,0 +1,49 @@
+name: Prepare verified HINKredience build 401
+on:
+  push:
+    branches:
+      - codex/deploy-build-401-helper
+permissions:
+  contents: write
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+      - name: Verify source and copy published build
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "8e45f3ac179f4101795978784458802228921ab5"
+          src="$(mktemp -d)"
+          git clone --quiet --depth 1 --branch web-build https://github.com/hincep-lab/hinkredience.git "$src"
+          test "$(git -C "$src" rev-parse HEAD)" = "bf9317cf38b66ce1e16fb21bb35bdab756885d1f"
+          python3 - "$src" <<'PY'
+          import hashlib, json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          manifest = json.loads((root / "apk.json").read_text())
+          assert manifest == {
+              "build": 401, "apk": "hinkredience.apk",
+              "sha256": "2c960cb56fcf0b92361efcb3c864807b4c866f35052e5f7b70f31180ad61aab9",
+              "size": 60767366, "branch": "main",
+              "commit": "53e8222676043305be4e87802fe2c4a64fc5a971"
+          }
+          apk = root / manifest["apk"]
+          assert apk.stat().st_size == manifest["size"]
+          assert hashlib.sha256(apk.read_bytes()).hexdigest() == manifest["sha256"]
+          assert (root / "index.html").is_file()
+          assert (root / "main.dart.js").is_file()
+          assert not any(p.is_symlink() for p in root.rglob("*") if ".git" not in p.parts)
+          PY
+          rsync -a --delete --exclude='.git' "$src/" app/
+          cmp "$src/apk.json" app/apk.json
+          git add -A -- app/
+          git diff --cached --stat
+          test -z "$(git diff --cached --name-only | grep -v '^app/' || true)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "HINKredience sestavení 401 – ověřený web a APK"
+          git push origin HEAD:refs/heads/codex/publish-build-401-assets
